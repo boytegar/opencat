@@ -1,4 +1,3 @@
-
 name: Build OpenCat
 
 on:
@@ -11,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag (e.g. v2). Leave empty for build only."
+        description: "Release tag (e.g. v2). Leave empty to publish to 'latest'."
         required: false
         type: string
         default: ""
@@ -21,24 +20,37 @@ permissions:
 
 jobs:
   build:
-    name: Build OpenCat Linux x86_64 (Debian 13 / FFmpeg 7)
-    runs-on: ubuntu-24.04
-
-    container:
-      image: debian:trixie
+    name: Build OpenCat Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
 
     steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
       - name: Install System Dependencies
         run: |
-          apt-get update
-
-          apt-get install -y \
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
             git \
             curl \
             ca-certificates \
+            xz-utils \
             build-essential \
             pkg-config \
             clang \
+            libclang-dev \
+            lld \
             cmake \
             nasm \
             yasm \
@@ -46,15 +58,8 @@ jobs:
             file \
             binutils \
             python3 \
+            zlib1g-dev \
             libasound2-dev \
-            ffmpeg \
-            libavcodec-dev \
-            libavdevice-dev \
-            libavfilter-dev \
-            libavformat-dev \
-            libavutil-dev \
-            libswresample-dev \
-            libswscale-dev \
             libgl1-mesa-dev \
             libegl-dev \
             libgles-dev \
@@ -72,27 +77,103 @@ jobs:
             libfontconfig1-dev \
             libfreetype-dev
 
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - name: Prepare Static FFmpeg Directory
+        run: |
+          sudo mkdir -p /opt/ffmpeg-static
+          sudo chown -R "$USER:$USER" /opt/ffmpeg-static
+
+      - name: Cache Static FFmpeg
+        id: cache-ffmpeg
+        uses: actions/cache@v4
         with:
-          ref: ${{ inputs.release_tag || github.ref }}
-          submodules: recursive
-          fetch-depth: 0
+          path: /opt/ffmpeg-static
+          key: ffmpeg-static-${{ matrix.arch }}-7.1.1-v1
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Check Rust
+      - name: Build Static FFmpeg 7.1.1 (x264 + libvpx)
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
         run: |
-          rustc --version
-          cargo --version
+          set -euo pipefail
+          mkdir -p /tmp/ffmpeg-build
+          cd /tmp/ffmpeg-build
 
-      - name: Check FFmpeg 7
+          git clone --depth 1 --branch stable https://code.videolan.org/videolan/x264.git
+          (
+            cd x264
+            ./configure \
+              --prefix=/opt/ffmpeg-static \
+              --enable-static \
+              --enable-pic \
+              --disable-cli
+            make -j"$(nproc)"
+            make install
+          )
+
+          git clone --depth 1 --branch v1.15.0 https://github.com/webmproject/libvpx.git
+          (
+            cd libvpx
+            ./configure \
+              --prefix=/opt/ffmpeg-static \
+              --enable-static \
+              --disable-shared \
+              --enable-pic \
+              --disable-examples \
+              --disable-tools \
+              --disable-docs \
+              --disable-unit-tests
+            make -j"$(nproc)"
+            make install
+          )
+
+          git clone --depth 1 --branch n7.1.1 https://github.com/FFmpeg/FFmpeg.git
+          (
+            cd FFmpeg
+            PKG_CONFIG_PATH=/opt/ffmpeg-static/lib/pkgconfig ./configure \
+              --prefix=/opt/ffmpeg-static \
+              --pkg-config-flags="--static" \
+              --extra-cflags="-fPIC -I/opt/ffmpeg-static/include" \
+              --extra-ldflags="-L/opt/ffmpeg-static/lib" \
+              --enable-static \
+              --disable-shared \
+              --enable-pic \
+              --disable-programs \
+              --disable-doc \
+              --disable-debug \
+              --disable-autodetect \
+              --enable-gpl \
+              --enable-version3 \
+              --enable-zlib \
+              --enable-libx264 \
+              --enable-libvpx
+            make -j"$(nproc)"
+            make install
+          )
+
+          rm -rf /tmp/ffmpeg-build
+
+      - name: Configure Static FFmpeg pkg-config Wrapper
         run: |
-          ffmpeg -version
+          sudo tee /usr/local/bin/ffmpeg-pkg-config >/dev/null <<'EOF'
+          #!/bin/sh
+          is_ffmpeg=0
+          has_libs=0
+          for arg in "$@"; do
+            case "$arg" in
+              libav*|libsw*) is_ffmpeg=1 ;;
+              --libs) has_libs=1 ;;
+            esac
+          done
+          if [ "$is_ffmpeg" = "1" ] && [ "$has_libs" = "1" ]; then
+            exec pkg-config --static --cflags "$@"
+          fi
+          exec pkg-config "$@"
+          EOF
+          sudo chmod +x /usr/local/bin/ffmpeg-pkg-config
 
-          echo "FFmpeg library versions:"
+          echo "PKG_CONFIG=/usr/local/bin/ffmpeg-pkg-config" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=/opt/ffmpeg-static/lib/pkgconfig" >> "$GITHUB_ENV"
 
+      - name: Check FFmpeg 7.1 Static Libraries
+        run: |
           pkg-config --modversion libavcodec
           pkg-config --modversion libavdevice
           pkg-config --modversion libavfilter
@@ -102,24 +183,29 @@ jobs:
           pkg-config --modversion libswscale
 
           CODEC_VERSION=$(pkg-config --modversion libavcodec)
-
           if [ "${CODEC_VERSION%%.*}" != "61" ]; then
             echo "ERROR: FFmpeg 7 required, found libavcodec $CODEC_VERSION"
             exit 1
           fi
 
-      - name: Fetch Prebuilt Dependencies
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+
+      - name: Check Rust
         run: |
-          if [ -f docker/fetch-prebuilt.sh ]; then
-            sh docker/fetch-prebuilt.sh
-          else
-            echo "ERROR: docker/fetch-prebuilt.sh not found"
-            exit 1
-          fi
+          rustc --version
+          cargo --version
 
       - name: Build OpenCat
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
         run: |
-          cargo build --release --locked -p opencat
+          cargo build --release --locked -p opencat --bin opencat
 
       - name: Verify Binary
         run: |
@@ -134,66 +220,137 @@ jobs:
             exit 1
           fi
 
+          if ldd target/release/opencat | grep -qE "libav|libsw|libx264|libvpx"; then
+            echo "ERROR: FFmpeg/codec libraries must be statically linked"
+            exit 1
+          fi
+
+          ./target/release/opencat --version
+          ./target/release/opencat --help >/dev/null
+
+      - name: Smoke Test on Arch Linux
+        if: matrix.arch == 'x86_64'
+        run: |
+          docker run --rm \
+            -v "$PWD/target/release/opencat:/usr/local/bin/opencat:ro" \
+            archlinux:latest \
+            bash -euo pipefail -c '
+              pacman -Sy --noconfirm --needed alsa-lib fontconfig freetype2 libglvnd libx11 wayland zlib
+              ldd /usr/local/bin/opencat
+              if ldd /usr/local/bin/opencat | grep -q "not found"; then
+                echo "ERROR: Missing shared libraries on Arch Linux"
+                exit 1
+              fi
+              opencat --version
+              opencat --help >/dev/null
+            '
+
       - name: Package Binary
         run: |
           mkdir -p release
-
           cp target/release/opencat release/opencat
-
-          cd release
-          zip -9 opencat-linux-x86_64.zip opencat
-
-          ls -lh opencat-linux-x86_64.zip
+          (
+            cd release
+            zip -9 "opencat-linux-${{ matrix.arch }}.zip" opencat
+            ls -lh "opencat-linux-${{ matrix.arch }}.zip"
+          )
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: opencat-linux-x86_64
-          path: release/opencat-linux-x86_64.zip
+          name: opencat-linux-${{ matrix.arch }}
+          path: release/opencat-linux-${{ matrix.arch }}.zip
           retention-days: 30
 
-      - name: Create Release Notes
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Determine Release Tag
         run: |
-          TAG="${{ inputs.release_tag || github.ref_name }}"
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="latest"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f "$TAG" "${{ github.sha }}"
+            git push -f origin "refs/tags/$TAG"
+          fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
 
-          cat > RELEASE_NOTES.md <<EOF
-          ## OpenCat Linux x86_64
+      - name: Create Release Notes
+        run: |
+          TAG="${{ env.RELEASE_TAG }}"
+          REPO="${{ github.repository }}"
 
-          Built on Debian 13 (Trixie) with FFmpeg 7.
+          cat > RELEASE_NOTES.md <<'EOF'
+          ## OpenCat Linux Multi-Arch (__TAG__)
+
+          Portable Linux builds (`x86_64` and `aarch64`) with FFmpeg 7.1, x264, and libvpx statically bundled.
+          Compatible with **Arch Linux / CachyOS**, **Debian 13+**, **Ubuntu 24.04+**, and other modern glibc Linux distributions.
 
           ### Download & Install
 
-          \`\`\`bash
-          curl -fL -o opencat-linux-x86_64.zip https://github.com/boytegar/opencat/releases/download/${TAG}/opencat-linux-x86_64.zip
-
+          #### x86_64
+          ```bash
+          curl -fL -o opencat-linux-x86_64.zip https://github.com/__REPO__/releases/download/__TAG__/opencat-linux-x86_64.zip
           python3 -m zipfile -e opencat-linux-x86_64.zip .
-
           sudo install -m 755 opencat /usr/local/bin/opencat
-          \`\`\`
+          ```
+
+          #### aarch64 (ARM64)
+          ```bash
+          curl -fL -o opencat-linux-aarch64.zip https://github.com/__REPO__/releases/download/__TAG__/opencat-linux-aarch64.zip
+          python3 -m zipfile -e opencat-linux-aarch64.zip .
+          sudo install -m 755 opencat /usr/local/bin/opencat
+          ```
 
           ### Verify
 
-          \`\`\`bash
+          ```bash
           opencat --version
-          \`\`\`
+          ```
 
-          ### Requirements
+          ### Runtime Requirements
 
-          - Debian 13 (Trixie)
-          - FFmpeg 7 runtime libraries
-          - EGL / OpenGL libraries
+          FFmpeg is statically linked inside the binary, so no specific system FFmpeg version is required.
 
+          - **Arch Linux / CachyOS**:
+            ```bash
+            sudo pacman -S --needed alsa-lib fontconfig freetype2 libglvnd libx11 wayland zlib
+            ```
+          - **Debian / Ubuntu**:
+            ```bash
+            sudo apt-get install -y libasound2t64 libegl1 libfontconfig1 libfreetype6 libgl1 libgles2 libwayland-client0 libwayland-egl1 libx11-6 zlib1g
+            ```
           EOF
 
+          sed -i "s|__TAG__|${TAG}|g; s|__REPO__|${REPO}|g" RELEASE_NOTES.md
+
       - name: Upload to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag || github.ref_name }}
-          name: OpenCat ${{ inputs.release_tag || github.ref_name }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: OpenCat ${{ env.RELEASE_TAG }}
           body_path: RELEASE_NOTES.md
-          files: release/opencat-linux-x86_64.zip
+          files: release/opencat-linux-*.zip
+          make_latest: true
           generate_release_notes: false
           fail_on_unmatched_files: true
         env:
