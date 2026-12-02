@@ -197,16 +197,18 @@ fn load_egl() -> std::result::Result<Egl, String> {
     unsafe fn resolve_opt_query_display_attrib(
         get_proc: unsafe extern "system" fn(*const c_char) -> *const c_void,
     ) -> Option<unsafe extern "system" fn(Display, i32, *mut c_void) -> u32> {
-        let core = get_proc(c"eglQueryDisplayAttrib".as_ptr().cast());
-        let khr = get_proc(c"eglQueryDisplayAttribKHR".as_ptr().cast());
+        let core = unsafe { get_proc(c"eglQueryDisplayAttrib".as_ptr().cast()) };
+        let khr = unsafe { get_proc(c"eglQueryDisplayAttribKHR".as_ptr().cast()) };
         let sym = if core.is_null() { khr } else { core };
         if sym.is_null() {
             return None;
         }
-        Some(std::mem::transmute::<
-            *const c_void,
-            unsafe extern "system" fn(Display, i32, *mut c_void) -> u32,
-        >(sym))
+        Some(unsafe {
+            std::mem::transmute::<
+                *const c_void,
+                unsafe extern "system" fn(Display, i32, *mut c_void) -> u32,
+            >(sym)
+        })
     }
     let get_proc: unsafe extern "system" fn(*const c_char) -> *const c_void;
     let module: usize;
@@ -273,7 +275,7 @@ fn load_egl() -> std::result::Result<Egl, String> {
         if module == 0 {
             return std::ptr::null();
         }
-        libc::dlsym(module as *mut c_void, name.as_ptr())
+        unsafe { libc::dlsym(module as *mut c_void, name.as_ptr()) }
     }
     #[cfg(target_os = "linux")]
     macro_rules! dlsym_opt {
