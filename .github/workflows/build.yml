@@ -3,7 +3,7 @@ name: Build OpenCat
 on:
   push:
     branches:
-      - main
+      - mirror
     tags:
       - "v*"
 
