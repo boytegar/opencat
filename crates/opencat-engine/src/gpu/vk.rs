@@ -169,13 +169,13 @@ impl VkSession {
             match of {
                 vk::GetProcOf::Instance(_, _) => unsafe {
                     entry
-                        .get_instance_proc_addr(instance_handle, name.as_ptr() as *const i8)
+                        .get_instance_proc_addr(instance_handle, name.as_ptr() as *const _)
                         .map(|f| f as *const std::ffi::c_void)
                         .unwrap_or(std::ptr::null())
                 },
                 vk::GetProcOf::Device(_, _) => unsafe {
                     get_proc_instance
-                        .get_device_proc_addr(device_handle, name.as_ptr() as *const i8)
+                        .get_device_proc_addr(device_handle, name.as_ptr() as *const _)
                         .map(|f| f as *const std::ffi::c_void)
                         .unwrap_or(std::ptr::null())
                 },
@@ -262,8 +262,13 @@ impl VkSession {
         if handles.get_instance_proc_addr.is_null() {
             return Err(anyhow!("ANGLE 未提供 vkGetInstanceProcAddr"));
         }
-        type PfnGetInstanceProcAddr =
-            unsafe extern "system" fn(ash::vk::Instance, *const i8) -> *const std::ffi::c_void;
+        // 字符指针用 c_char：ash 0.38 取 *const u8，ANGLE 取 *const i8。
+        // 统一按 c_char 声明，调用处用 `as *const c_char` / 裸 `.as_ptr()`
+        // 转换，两边都不再报 E0308。
+        type PfnGetInstanceProcAddr = unsafe extern "system" fn(
+            ash::vk::Instance,
+            *const std::os::raw::c_char,
+        ) -> *const std::ffi::c_void;
         let gipa: PfnGetInstanceProcAddr =
             unsafe { std::mem::transmute(handles.get_instance_proc_addr) };
         // 全局命令兜底：ANGLE 的 gipa 是 libGLESv2 内部的 dispatch（ANGLE
@@ -366,8 +371,10 @@ impl VkSession {
         };
         // device 句柄由 ANGLE 自带 loader 注册。设备级函数走同一个 loader
         // 的 vkGetDeviceProcAddr，避免混合 dispatch。
-        type PfnGetDeviceProcAddr =
-            unsafe extern "system" fn(ash::vk::Device, *const i8) -> *const std::ffi::c_void;
+        type PfnGetDeviceProcAddr = unsafe extern "system" fn(
+            ash::vk::Device,
+            *const std::os::raw::c_char,
+        ) -> *const std::ffi::c_void;
         // loader 级 gdpa：**不能**经 ANGLE gipa 取——ANGLE 对部分 device
         // 命令有自己的 interpose（trace 里 vkQueueSubmit 与其他函数来自
         // 不同模块），Skia/VMA 拿到混合 dispatch 后析构崩在 ICD 内。
@@ -439,7 +446,7 @@ impl VkSession {
             let name = name.to_str().unwrap_or("");
             match of {
                 vk::GetProcOf::Instance(_, _) => unsafe {
-                    let p = gipa(instance, name.as_ptr() as *const i8);
+                    let p = gipa(instance, name.as_ptr() as *const std::os::raw::c_char);
                     let p = if p.is_null() {
                         dlsym_global(name)
                     } else {
@@ -453,7 +460,7 @@ impl VkSession {
                 },
                 vk::GetProcOf::Device(_, _) => unsafe {
                     let p = match loader_gdpa {
-                        Some(f) => f(device, name.as_ptr() as *const i8),
+                        Some(f) => f(device, name.as_ptr() as *const std::os::raw::c_char),
                         None => {
                             // 无 loader 可用（理论上不发生）：退回 ANGLE dispatch。
                             let p = gipa(instance, c"vkGetDeviceProcAddr".as_ptr());
@@ -461,7 +468,7 @@ impl VkSession {
                                 std::ptr::null()
                             } else {
                                 let f: PfnGetDeviceProcAddr = std::mem::transmute(p);
-                                f(device, name.as_ptr() as *const i8)
+                                f(device, name.as_ptr() as *const std::os::raw::c_char)
                             }
                         }
                     };

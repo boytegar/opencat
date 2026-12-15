@@ -259,15 +259,23 @@ fn ensure_caps<'a>(
     scope: &mut PinScope<'_, '_>,
     env: &FrameEnv,
 ) -> Result<&'a mut BundleInst, String> {
-    let Some(inst) = bundles.get_mut(bundle.key.as_ref()) else {
-        return Err("bundle not evaluated".into());
+    // 先只读判定 + 取句柄：这里若直接 `get_mut` 后提前 `return Ok(inst)`，
+    // 那个可变借用会被返回类型的 `'a` 拖住，后面再次 `get_mut` 触发 E0499。
+    // 把读借用收在块内，最后只做一次 `get_mut`。
+    let (same_frame, set_caps) = {
+        let Some(inst) = bundles.get(bundle.key.as_ref()) else {
+            return Err("bundle not evaluated".into());
+        };
+        let same_frame = inst
+            .caps_key
+            .as_ref()
+            .is_some_and(|k| std::sync::Arc::ptr_eq(k, &env.args_json));
+        (same_frame, v8::Local::new(scope, &inst.set_caps))
     };
-    if inst
-        .caps_key
-        .as_ref()
-        .is_some_and(|k| std::sync::Arc::ptr_eq(k, &env.args_json))
-    {
-        return Ok(inst);
+    if same_frame {
+        return Ok(bundles
+            .get_mut(bundle.key.as_ref())
+            .expect("inst re-borrow"));
     }
     let Some(s) = v8::String::new(scope, env.args_json.as_ref()) else {
         return Err("args string alloc failed".into());
@@ -286,7 +294,6 @@ fn ensure_caps<'a>(
         let v = rebuild_shared(scope, v, &env.shared)?;
         args.push(v);
     }
-    let set_caps = v8::Local::new(scope, &inst.set_caps);
     v8::tc_scope!(let tc, scope);
     if set_caps.call(tc, v8::undefined(tc).into(), &args).is_none() {
         return Err(caught!(tc, "setCaps"));
